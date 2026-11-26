@@ -1,0 +1,43 @@
+# Music Player 7D
+
+Music Player 7D 是第一代 Canon EOS 7D 的 Magic Lantern 机内 MP3 播放器。白色磁带界面会滚动显示较长的歌曲名和歌手名，播放时转轴缓慢转动，暂停时停止。
+
+An on-camera MP3 player for the original Canon EOS 7D, with an animated cassette interface.
+
+## 兼容环境
+
+- 第一代 **Canon EOS 7D**，佳能原厂固件 **2.0.3**。
+- Magic Lantern **lua_fix**（`lua_fix.2020Dec28.7D203`，模块 API **7.0**）及对应的 `7D_203.sym`。
+- 发布文件为实验版模块。此前版本的 MP3 播放已在一台 7D 上确认，发布版的白色界面和放大字体尚未在实机上验证。
+
+## 安装与操作
+
+1. 从 [Releases](https://github.com/EntoncesRMFC/music7d/releases) 下载 `music7d.mo`，复制到 CF 卡的 `ML/MODULES/`。
+2. 将 MP3 文件放在 `ML/MUSIC/`，打开 Magic Lantern 的 **Modules** 菜单启用模块，重启相机。
+3. 从 **Games → Music Player** 打开播放器。曲目按文件名排序。
+
+| 按键 | 功能 |
+| --- | --- |
+| SET | 暂停 / 继续 |
+| 左 / 右 | 上一首 / 下一首 |
+| 上 / 下 | 调节音量 |
+| Q | 切换顺序播放、列表循环、单曲循环 |
+| MENU | 退出播放器 |
+
+歌曲信息来自 ID3v2 标签，标题缺失时显示文件名。相机字体的显示范围为 ASCII。总时长前的 `~` 表示估算值，变码率文件可能存在偏差。`DROPS` 是播放缓冲不足次数。
+
+## 从源码构建
+
+使用 GNU Make 和带 C 头文件的 Arm GNU Toolchain（`arm-none-eabi-gcc`）。在 Bash 或兼容环境下运行：
+
+```sh
+make
+```
+
+输出为 `build/music7d.mo`。工具链未加入 PATH 时，可使用 `make CROSS_COMPILE=/path/to/bin/arm-none-eabi-`。Windows 可在 Git Bash 中调用 `mingw32-make`。仓库包含构建所需的 Magic Lantern API 头文件。
+
+## 许可证与来源
+
+- 播放器使用 GPL-2.0。许可证见 [LICENSE](LICENSE)。
+- 定点 MP3 解码使用 [libmad](https://github.com/sezero/libmad/tree/486f902c6c686eafced3450851849527e29bc7f6)。原始版权声明和许可证见 [COPYRIGHT](libmad/COPYRIGHT) 和 [COPYING](libmad/COPYING)。
+- [Magic Lantern](https://www.magiclantern.fm/) 头文件来自 `lua_fix` 变更集 `7e5067c0a8cf25b0581f3bed89a43ab3ef2695cb`，保留在 [vendor/magic-lantern](vendor/magic-lantern)。
