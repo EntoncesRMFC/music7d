@@ -8,13 +8,13 @@ An on-camera MP3 player for the original Canon EOS 7D, with an animated cassette
 
 - 第一代 **Canon EOS 7D**，佳能原厂固件 **2.0.3**。
 - Magic Lantern **lua_fix**（`lua_fix.2020Dec28.7D203`，模块 API **7.0**）及对应的 `7D_203.sym`。
-- 发布文件为实验版模块。此前版本的 MP3 播放已在一台 7D 上确认，发布版的白色界面和放大字体尚未在实机上验证。
+- 发布文件为实验版模块。目前版本的 MP3 播放器已在一台 7D 上确认(是的，就是我自己的)，鉴于7d是个老古董了，音量高的时候往往会炸音，偶尔卡顿。
 
 ## 安装与操作
 
 1. 从 [Releases](https://github.com/EntoncesRMFC/music7d/releases) 下载 `music7d.mo`，复制到 CF 卡的 `ML/MODULES/`。
 2. 将 MP3 文件放在 `ML/MUSIC/`，打开 Magic Lantern 的 **Modules** 菜单启用模块，重启相机。
-3. 从 **Games → Music Player** 打开播放器。曲目按文件名排序。
+3. 照常按删除键进入ml页面，从 **Games → Music Player** 打开播放器(如果你在canon相机上玩过doom应该知道在哪)。曲目按文件名排序。
 
 | 按键 | 功能 |
 | --- | --- |
@@ -24,7 +24,7 @@ An on-camera MP3 player for the original Canon EOS 7D, with an animated cassette
 | Q | 切换顺序播放、列表循环、单曲循环 |
 | MENU | 退出播放器 |
 
-歌曲信息来自 ID3v2 标签，标题缺失时显示文件名。相机字体的显示范围为 ASCII。总时长前的 `~` 表示估算值，变码率文件可能存在偏差。`DROPS` 是播放缓冲不足次数。
+歌曲信息来自 ID3v2 标签，标题缺失时显示文件名。相机字体的显示范围为 ASCII，其他的显示为‘??’，比如Beyoncé就会显示为Beyonc??。总时长前的 `~` 表示估算值，变码率文件可能存在偏差。`DROPS` 是播放缓存不足次数。
 
 ## 从源码构建
 
