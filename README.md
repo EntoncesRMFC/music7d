@@ -1,87 +1,113 @@
 # Music Player 7D
 
-[中文](#中文) · [English](#english)
+[中文](#中文) · [English](#english) · [下载模块 / Download](https://github.com/EntoncesRMFC/music7d/releases/latest/download/music7d.mo)
 
 ## 中文
 
-Music Player 7D 是第一代 Canon EOS 7D 的 Magic Lantern 机内 MP3 播放器。白色磁带界面会滚动显示较长的歌曲名和歌手名，播放时转轴缓慢转动，暂停时停止。
+把 MP3 放进 CF 卡，就能在第一代 Canon EOS 7D 上听歌。播放页是一盘白色磁带，转轴随播放缓缓转动，暂停时停住。开启后台播放后，半按快门就能回去对焦、拍照，拍摄屏右下角会显示正在播放的曲目。
 
-### 兼容环境
+### 安装与更新
 
-- 第一代 **Canon EOS 7D**，佳能原厂固件 **2.0.3**。
-- Magic Lantern **lua_fix**（`lua_fix.2020Dec28.7D203`，模块 API **7.0**）及对应的 `7D_203.sym`。
-- 发布文件为实验版模块。目前版本的 MP3 播放器已在一台 7D 上确认(是的，就是我自己的)，鉴于7d是个老古董了，音量高的时候往往会炸音，偶尔卡顿。
+已在作者自己的 EOS 7D 上测试。相机使用佳能固件 **2.0.3** 和 Magic Lantern **`lua_fix.2020Dec28.7D203`**（模块 API **7.0**），卡上需有该版本配套的 `7D_203.sym`。
 
-### 安装与操作
+1. 下载 [music7d.mo](https://github.com/EntoncesRMFC/music7d/releases/latest/download/music7d.mo)，复制到 CF 卡的 `ML/MODULES/`。更新时覆盖同名文件。
+2. 在卡上创建 `ML/MUSIC/`，把 MP3 直接放进去。播放器最多读取 128 首，按文件名排序。
+3. 插卡开机，在 Magic Lantern 的 **Modules** 菜单启用 **music7d**，然后重启相机。
+4. 按机身删除键打开 Magic Lantern 菜单，在 **Games → Music Player** 上按 **SET** 开始播放。
 
-1. 从 [Releases](https://github.com/EntoncesRMFC/music7d/releases) 下载 `music7d.mo`，复制到 CF 卡的 `ML/MODULES/`。
-2. 将 MP3 文件放在 `ML/MUSIC/`，打开 Magic Lantern 的 **Modules** 菜单启用模块，重启相机。
-3. 照常按删除键进入ml页面，从 **Games → Music Player** 打开播放器(如果你在canon相机上玩过doom应该知道在哪)。曲目按文件名排序。
+### 边拍照边听歌
+
+在 **Games** 菜单中选中 **Music Player**，按 **Q** 打开设置，将 **Background play** 从默认的 **OFF** 改为 **ON**。返回该菜单项，按 **SET** 进入磁带页。
+
+- **拍照**　半按快门收起播放器并对焦，全按拍照。音乐继续，拍摄屏右下角的小窗显示歌名、歌手和已播时间。
+- **回看或熄屏**　回看照片、打开菜单或屏幕熄灭时，小窗隐藏，音乐继续。重回拍摄屏后，小窗恢复显示。
+- **回到播放器**　再次打开 **Games → Music Player**，即可接着控制当前曲目。要结束播放，在该菜单项按 **Q**，选择 **Stop playback**。
+- **录像**　开始录像会停止音乐。录像结束后，需要听歌时手动重新打开播放器。
+
+### 磁带页操作
 
 | 按键 | 功能 |
 | --- | --- |
-| SET | 暂停 / 继续 |
+| SET | 暂停或继续 |
 | 左 / 右 | 上一首 / 下一首 |
-| 上 / 下 | 调节音量 |
-| Q | 切换顺序播放、列表循环、单曲循环 |
-| MENU | 退出播放器 |
+| 上 / 下 | 调高 / 调低音量（1–8 档） |
+| Q | 依次切换顺序播放、列表循环、单曲循环、随机播放 |
+| MENU | 返回 ML 菜单。开启后台播放时音乐继续，关闭时停止 |
+| 半按快门 | 返回拍摄。是否继续放歌取决于后台播放设置 |
 
-歌曲信息来自 ID3v2 标签，标题缺失时显示文件名。相机字体的显示范围为 ASCII，其他的显示为‘??’，比如Beyoncé就会显示为Beyonc??。总时长前的 `~` 表示估算值，变码率文件可能存在偏差。`DROPS` 是播放缓存不足次数。
+顺序播放（`SEQUENCE`）在列表末尾停止。`REPEAT ALL` 循环整个列表，`REPEAT ONE` 循环当前曲目。切换到 `SHUFFLE` 时，当前曲目计入本轮，每首各播一次再重新洗牌。有两首以上时，两轮交界也会换歌。按左键可回听上一首。
 
-### 从源码构建
+### 看懂播放页
 
-使用 GNU Make 和带 C 头文件的 Arm GNU Toolchain（`arm-none-eabi-gcc`）。在 Bash 或兼容环境下运行：
-
-```sh
-make
-```
-
-输出为 `build/music7d.mo`。工具链未加入 PATH 时，可使用 `make CROSS_COMPILE=/path/to/bin/arm-none-eabi-`。Windows 可在 Git Bash 中调用 `mingw32-make`。仓库包含构建所需的 Magic Lantern API 头文件。
-
-### 许可证与来源
-
-- 播放器使用 GPL-2.0。许可证见 [LICENSE](LICENSE)。
-- 定点 MP3 解码使用 [libmad](https://github.com/sezero/libmad/tree/486f902c6c686eafced3450851849527e29bc7f6)。原始版权声明和许可证见 [COPYRIGHT](libmad/COPYRIGHT) 和 [COPYING](libmad/COPYING)。
-- [Magic Lantern](https://www.magiclantern.fm/) 头文件来自 `lua_fix` 变更集 `7e5067c0a8cf25b0581f3bed89a43ab3ef2695cb`，保留在 [vendor/magic-lantern](vendor/magic-lantern)。
+- 歌名和歌手名取自 ID3v2.3 / v2.4 标签，长文本会滚动。缺少标题时显示文件名。机内字体支持 ASCII，中文和重音字母等字符会显示为问号。
+- 左上角是相机时间，右上角是剩余电量。两个转轴间的 `LEVEL` 显示音乐信号强弱，暂停时熄灭。
+- 进度条旁的 `~` 表示总时长为估算值，变码率 MP3 可能有偏差。`DROPS` 统计播放缓存未及时补满的次数。
+- 实测较高音量可能出现破音，偶尔也会卡顿。出现破音时，可以在磁带页按下方向键降低音量。
 
 ## English
 
-Music Player 7D is an on-camera MP3 player for the original Canon EOS 7D running Magic Lantern. The white cassette interface scrolls long track and artist names. The reels turn slowly during playback and stop when paused.
+Copy MP3s to a CF card and play them on the original Canon EOS 7D. The white cassette’s reels turn slowly with the music and stop when you pause. With background playback enabled, half-press the shutter to focus and shoot. A small panel in the lower-right corner of the shooting screen shows what’s playing.
 
-### Compatibility
+### Install or update
 
-- The original **Canon EOS 7D** with Canon firmware **2.0.3**.
-- Magic Lantern **lua_fix** (`lua_fix.2020Dec28.7D203`, module API **7.0**) and its matching `7D_203.sym`.
-- This is an experimental module. I've tested MP3 playback with this version on one 7D (yes, my own). The 7D is an old camera by now, so the audio tends to distort at higher volumes and playback can occasionally stutter.
+Tested on the author’s EOS 7D with Canon firmware **2.0.3** and Magic Lantern **`lua_fix.2020Dec28.7D203`** (module API **7.0**). The card needs the matching `7D_203.sym` from that Magic Lantern build.
 
-### Installation and controls
+1. Download [music7d.mo](https://github.com/EntoncesRMFC/music7d/releases/latest/download/music7d.mo) and copy it to `ML/MODULES/` on the CF card. To update, replace the existing file.
+2. Create `ML/MUSIC/` on the card and put your MP3s directly in it. The player reads up to 128 tracks and sorts them by filename.
+3. Insert the card, enable **music7d** in Magic Lantern’s **Modules** menu, and restart the camera.
+4. Press the camera’s Delete button to open Magic Lantern. Highlight **Games → Music Player** and press **SET** to play.
 
-1. Download `music7d.mo` from [Releases](https://github.com/EntoncesRMFC/music7d/releases) and copy it to `ML/MODULES/` on your CF card.
-2. Put your MP3 files in `ML/MUSIC/`, enable the module in Magic Lantern's **Modules** menu, and restart the camera.
-3. Press the Delete button as usual to open the Magic Lantern menu, then go to **Games → Music Player**. If you've played Doom on a Canon camera, you probably know where to look. Tracks are sorted by filename.
+### Listen while taking photos
+
+In **Games**, highlight **Music Player** and press **Q** to open its settings. Change **Background play** from **OFF** (the default) to **ON**. Return to the menu entry and press **SET** to open the cassette screen.
+
+- **Take a photo.** Half-press the shutter to leave the player and focus, then press fully to shoot. Music continues. The panel shows the title, artist, and elapsed time.
+- **Review photos or turn off the display.** The panel hides during image review, in menus, and while the screen is off. Music continues, and the panel reappears when you return to the shooting screen.
+- **Return to the player.** Open **Games → Music Player** again to control the current track. To stop playback completely, highlight the menu entry, press **Q**, and choose **Stop playback**.
+- **Record a movie.** Starting a recording stops the music. Open the player manually when you want to listen again.
+
+### Cassette controls
 
 | Button | Action |
 | --- | --- |
-| SET | Pause / resume |
+| SET | Pause or resume |
 | Left / Right | Previous / next track |
-| Up / Down | Adjust volume |
-| Q | Switch between sequential playback, repeat all, and repeat one |
-| MENU | Exit the player |
+| Up / Down | Raise / lower the volume (levels 1–8) |
+| Q | Cycle through sequence, repeat all, repeat one, and shuffle |
+| MENU | Return to the ML menu. Music continues if background playback is on and stops if it is off |
+| Half-press shutter | Return to shooting. The background playback setting determines whether the music continues |
 
-Track information comes from ID3v2 tags. The player shows the filename if no title is available. The camera font supports ASCII, so characters outside that range appear as question marks. For example, `Beyoncé` appears as `Beyonc??`. A `~` before the total duration indicates an estimate, which can be off for variable-bitrate files. `DROPS` counts playback buffer underruns.
+`SEQUENCE` stops at the end of the list. `REPEAT ALL` loops the list and `REPEAT ONE` loops the current song. When you switch to `SHUFFLE`, the current track counts as the first of the round. Each track plays once before the next shuffle. With at least two tracks, the first song in a new round differs from the last song in the previous round. Press Left to revisit the previous track.
 
-### Building from source
+### Reading the display
 
-Use GNU Make and the Arm GNU Toolchain (`arm-none-eabi-gcc`) with C headers installed. Run this in Bash or a compatible shell.
+- Long titles and artist names scroll. The player reads ID3v2.3 / v2.4 tags and uses the filename when a title is missing. The camera font supports ASCII. Other characters, including accented letters, appear as question marks.
+- The camera clock is at the top left and the battery level at the top right. The `LEVEL` meter between the reels follows the music and goes dark when paused.
+- A `~` beside the progress bar marks an estimated duration. The estimate can be off for variable-bitrate MP3s. `DROPS` counts playback buffer underruns.
+- Higher volumes can distort on the tested camera, and playback occasionally stutters. If you hear distortion, press Down on the cassette screen to lower the volume.
+
+## 从源码构建 / Build from source
+
+需要 GNU Make 和带 C 头文件的 Arm GNU Toolchain。在 Bash 中打开仓库目录并运行以下命令。
+
+Use GNU Make and the Arm GNU Toolchain with C headers installed. Run this from the repository root in Bash.
 
 ```sh
 make
 ```
 
-The build produces `build/music7d.mo`. If the toolchain is outside your PATH, run `make CROSS_COMPILE=/path/to/bin/arm-none-eabi-`. On Windows, you can run `mingw32-make` from Git Bash. The repository includes the Magic Lantern API headers required for the build.
+输出文件 / Output file — `build/music7d.mo`
 
-### License and credits
+若工具链未加入 PATH，可指定前缀。Windows 用户可在 Git Bash 中将 `make` 换为 `mingw32-make`。
 
-- The player is licensed under GPL-2.0. See [LICENSE](LICENSE).
-- The player uses [libmad](https://github.com/sezero/libmad/tree/486f902c6c686eafced3450851849527e29bc7f6) for fixed-point MP3 decoding. See [COPYRIGHT](libmad/COPYRIGHT) and [COPYING](libmad/COPYING) for the original copyright notice and license.
-- The [Magic Lantern](https://www.magiclantern.fm/) headers in [vendor/magic-lantern](vendor/magic-lantern) come from `lua_fix` changeset `7e5067c0a8cf25b0581f3bed89a43ab3ef2695cb`.
+If the toolchain is outside your PATH, specify its prefix. On Windows, use `mingw32-make` from Git Bash.
+
+```sh
+make CROSS_COMPILE=/path/to/bin/arm-none-eabi-
+```
+
+## 许可与来源 / License and credits
+
+- 播放器采用 GPL-2.0 许可证。The player is licensed under GPL-2.0. [LICENSE](LICENSE)
+- 定点 MP3 解码由 libmad 提供。Fixed-point MP3 decoding uses libmad. [Upstream revision](https://github.com/sezero/libmad/tree/486f902c6c686eafced3450851849527e29bc7f6) · [Copyright](libmad/COPYRIGHT) · [License](libmad/COPYING)
+- 仓库包含构建所需的 Magic Lantern 头文件。The bundled Magic Lantern headers come from `lua_fix` revision `7e5067c0a8cf25b0581f3bed89a43ab3ef2695cb`. [Magic Lantern](https://www.magiclantern.fm/) · [Bundled headers and license](vendor/magic-lantern)

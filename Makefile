@@ -13,8 +13,9 @@ CFLAGS += -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -MMD -MP
 
 MAD_NAMES = bit fixed frame huffman layer12 layer3 stream synth timer
 MAD_OBJS = $(addprefix build/mad_,$(addsuffix .o,$(MAD_NAMES)))
-OBJECTS = build/music7d.o build/decoder.o $(MAD_OBJS)
+OBJECTS = build/music7d.o build/now_playing.o build/decoder.o $(MAD_OBJS)
 ENTRY_POINTS = -u __module_info_music7d -u __module_strings_music7d -u __module_cbr_music7d
+ENTRY_POINTS += -u __module_config_music7d -u __module_prophandlers_music7d
 
 .DELETE_ON_ERROR:
 .PHONY: all

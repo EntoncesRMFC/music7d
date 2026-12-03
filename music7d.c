@@ -2,10 +2,13 @@
 #include <dryos.h>
 #include <bmp.h>
 #include <menu.h>
+#include <config.h>
+#include <property.h>
 #include <fio-ml.h>
 #include <string.h>
 #include <stdint.h>
 #include "decoder.h"
+#include "now_playing.h"
 
 extern int get_ms_clock(void);
 extern void *memmove(void *, const void *, size_t);
@@ -26,26 +29,40 @@ extern void SetAudioVolumeOut(int);
 extern void audio_configure(int);
 extern int beep_playing;
 extern int menu_redraw_blocked;
+extern int GetBatteryLevel(void);
+extern int is_menu_help_active(void);
 
 static char tracks[TRACK_LIMIT][NAME_SIZE];
-static int track_count, track_index, play_mode;
+static int track_count, track_index;
+/* The key handler advances this counter. The player can detect shuffle re-entry. */
+static volatile unsigned mode_selection;
+static uint8_t shuffle_order[2 * TRACK_LIMIT];
+static int shuffle_length, shuffle_pos;
+static unsigned shuffle_selection;
+static volatile CONFIG_INT("music7d.background", allow_background, 0);
 static volatile int running, command, audio_active, audio_stop;
+static volatile int exit_requested, foreground_requested, page_owned;
+static int page_drawn, last_battery, output_owned;
+static volatile int dac_stop_sent;
+static char *launch_menu;
 static volatile int output_volume = 4, paused;
 static volatile unsigned int underruns, played_samples;
 static uint32_t estimated_seconds;
 static volatile int slot_state[PCM_SLOTS];
+static volatile uint16_t slot_level[PCM_SLOTS], playing_level;
 static int slot_size[PCM_SLOTS];
 static int16_t *pcm[PCM_SLOTS], *silence;
 static int inflight[2], read_slot, write_slot;
 static uint8_t *input;
 static music_decoder decoder;
 static int16_t decoded_pcm[MUSIC_MAX_PCM_VALUES];
-static char title[96], artist[96], status[96];
+static char title[96], artist[96];
+static const char *notice;
 static uint32_t played_bytes, total_bytes;
 static int sample_rate, channel_count;
 
-enum { CMD_NONE, CMD_EXIT, CMD_PREV, CMD_NEXT, CMD_RESTART };
-enum { MODE_SEQUENCE, MODE_LIST_LOOP, MODE_ONE_LOOP };
+enum { CMD_NONE, CMD_PREV, CMD_NEXT };
+enum { MODE_SEQUENCE, MODE_LIST_LOOP, MODE_ONE_LOOP, MODE_SHUFFLE, MODE_COUNT };
 
 static int has_mp3_extension(const char *name)
 {
@@ -81,6 +98,53 @@ static void scan_tracks(void)
         }
         memcpy(tracks[j], temp, NAME_SIZE);
     }
+}
+
+/* Keep the preceding round as well, so LEFT works across a shuffle boundary. */
+static void append_shuffle_round(int first)
+{
+    if (shuffle_length == 2 * track_count) {
+        memmove(shuffle_order, shuffle_order + track_count, track_count);
+        shuffle_length -= track_count;
+        shuffle_pos -= track_count;
+    }
+    uint8_t *order = shuffle_order + shuffle_length;
+    for (int i = 0; i < track_count; i++) order[i] = i;
+    order[first] = 0;
+    order[0] = first;
+    /* Fisher-Yates on the remaining tracks, keeping the chosen first track. */
+    for (int i = track_count - 1; i > 1; i--) {
+        int j = 1 + rand() % i;
+        uint8_t temp = order[i];
+        order[i] = order[j];
+        order[j] = temp;
+    }
+    shuffle_length += track_count;
+}
+
+static void move_track(int step, unsigned selection)
+{
+    if (track_count < 2) { track_index = 0; return; }
+    if (selection % MODE_COUNT != MODE_SHUFFLE) {
+        track_index = (track_index + track_count + step) % track_count;
+        return;
+    }
+    if (!shuffle_length || selection != shuffle_selection) {
+        shuffle_length = shuffle_pos = 0;
+        shuffle_selection = selection;
+        append_shuffle_round(track_index);
+    }
+    if (step > 0) {
+        if (shuffle_pos + 1 == shuffle_length) {
+            int first = rand() % (track_count - 1);
+            if (first >= track_index) first++;
+            append_shuffle_round(first);
+        }
+        shuffle_pos++;
+    } else if (shuffle_pos > 0) {
+        shuffle_pos--;
+    }
+    track_index = shuffle_order[shuffle_pos];
 }
 
 static uint32_t synchsafe(const uint8_t *p)
@@ -161,14 +225,37 @@ static int read_metadata(FILE *file)
 static void stopped(void *arg)
 {
     (void)arg;
+    playing_level = 0;
     audio_active = 0;
+}
+
+static int player_stopping(void)
+{
+    if (RECORDING || ml_shutdown_requested || (!foreground_requested && !allow_background))
+        exit_requested = 1;
+    return exit_requested;
+}
+
+static void leave_player(void)
+{
+    if (!allow_background) exit_requested = 1;
+    foreground_requested = 0;
+}
+
+/* Latch even a brief remote recording start while the player is waiting for the card. */
+PROP_HANDLER(PROP_MVR_REC_START)
+{
+    if (running && buf && len >= sizeof(*buf) && buf[0]) exit_requested = 1;
 }
 
 static void audio_callback(void *arg)
 {
     (void)arg;
-    if (audio_stop) {
-        StopASIFDMADAC(stopped, 0);
+    if (player_stopping() || audio_stop) {
+        if (!dac_stop_sent) {
+            dac_stop_sent = 1;
+            StopASIFDMADAC(stopped, 0);
+        }
         return;
     }
     if (inflight[0] >= 0) {
@@ -176,6 +263,7 @@ static void audio_callback(void *arg)
         slot_state[inflight[0]] = 0;
     }
     inflight[0] = inflight[1];
+    playing_level = inflight[0] >= 0 ? slot_level[inflight[0]] : 0;
     if (paused) {
         inflight[1] = -1;
         SetNextASIFDACBuffer(silence, MUSIC_MAX_PCM_VALUES);
@@ -194,12 +282,33 @@ static void audio_callback(void *arg)
 
 static void stop_audio(void)
 {
-    if (audio_active) {
-        audio_stop = 1;
-        while (audio_active) msleep(10);
-        beep_playing = 0;
-        audio_configure(1);
+    if (!output_owned) return;
+    audio_stop = 1;
+    while (audio_active) msleep(5);
+    output_owned = 0;
+    beep_playing = 0;
+    if (!ml_shutdown_requested) audio_configure(1);
+}
+
+/* Measure the mono program signal before the camera's deliberately low output gain. */
+static uint16_t mix_pcm(const int16_t *source, int16_t *output, int samples, int channels, int gain)
+{
+    uint32_t magnitude = 0;
+    if (channels == 2) {
+        for (int i = 0; i < samples; i++) {
+            int mixed = (int)source[2 * i] + source[2 * i + 1];
+            magnitude += mixed < 0 ? -mixed : mixed;
+            output[i] = (mixed * gain) / 256;
+        }
+        magnitude /= 2;
+    } else {
+        for (int i = 0; i < samples; i++) {
+            int sample = source[i];
+            magnitude += sample < 0 ? -sample : sample;
+            output[i] = (sample * gain) / 128;
+        }
     }
+    return magnitude / samples;
 }
 
 /* Scroll by character while keeping the rendered text inside the label. */
@@ -220,45 +329,107 @@ static void marquee(const char *text, unsigned tick, char *out, int capacity, in
     out[bmp_strlen_clipped(font, out, 500)] = 0;
 }
 
-/* 32 angular positions at 200 ms per frame give a 6.4-second rotation. */
-static void reel(int x, int y, unsigned phase, int tape_radius)
+enum { REEL_Y = 226, REEL_PHASES = 144, REEL_FRAME_MS = 80, UI_FRAME_MS = 200 };
+enum { HUB_HALF = 24, HUB_SIZE = 2 * HUB_HALF + 1 };
+static const int reel_x[] = { 235, 485 };
+
+/* The tape changes radius only 14 times per song. Paint just the annulus. */
+static void draw_winding(uint8_t *center, int radius)
 {
-    static const signed char xs[32] = {
-        0, 5, 10, 14, 18, 22, 24, 25, 26, 25, 24, 22, 18, 14, 10, 5,
-        0, -5, -10, -14, -18, -22, -24, -25, -26, -25, -24, -22, -18, -14, -10, -5
-    };
-    static const signed char ys[32] = {
-        -26, -25, -24, -22, -18, -14, -10, -5, 0, 5, 10, 14, 18, 22, 24, 25,
-        26, 25, 24, 22, 18, 14, 10, 5, 0, -5, -10, -14, -18, -22, -24, -25
-    };
-    fill_circle(x, y, 55, COLOR_BLACK);
-    fill_circle(x, y, tape_radius, COLOR_DARK_ORANGE_MOD);
-    draw_circle(x, y, tape_radius - 5, COLOR_GRAY(35));
-    draw_circle(x, y, tape_radius - 10, COLOR_GRAY(35));
-    fill_circle(x, y, 31, COLOR_ALMOST_WHITE);
-    fill_circle(x, y, 25, COLOR_BLACK);
-    for (int i = 0; i < 3; i++) {
-        int n = (phase + i * 11) & 31;
-        int x1 = x + xs[n] / 3, y1 = y + ys[n] / 3;
-        int x2 = x + xs[n] * 23 / 26, y2 = y + ys[n] * 23 / 26;
-        draw_line(x1, y1, x2, y2, COLOR_ALMOST_WHITE);
-        draw_line(x1 + 1, y1, x2 + 1, y2, COLOR_ALMOST_WHITE);
-        draw_line(x1 - 1, y1, x2 - 1, y2, COLOR_ALMOST_WHITE);
+    int outer_ring = radius - 5, inner_ring = radius - 10;
+    for (int y = -55; y <= 55; y++) {
+        uint8_t *row = center + y * BMPPITCH;
+        for (int x = -55; x <= 55; x++) {
+            int d2 = x * x + y * y;
+            if (d2 <= 31 * 31 || d2 > 55 * 55) continue;
+            int color = d2 <= radius * radius ? COLOR_DARK_ORANGE_MOD : COLOR_BLACK;
+            if (ABS(d2 - outer_ring * outer_ring) <= outer_ring ||
+                ABS(d2 - inner_ring * inner_ring) <= inner_ring) color = COLOR_GRAY(35);
+            row[x] = color;
+        }
     }
-    fill_circle(x, y, 5, COLOR_ALMOST_WHITE);
 }
 
-static void draw_dynamic(void)
+/* Quarter-wave sine in units of 1/256, one entry per 2.5 degrees. */
+static int reel_sine(unsigned phase)
 {
-    static const char *modes[] = { "SEQUENCE", "REPEAT ALL", "REPEAT ONE" };
-    static unsigned phase;
-    unsigned tick = (unsigned)get_ms_clock() / 200;
+    static const uint16_t quarter[] = {
+        0, 11, 22, 33, 44, 55, 66, 77, 88, 98, 108, 118, 128,
+        138, 147, 156, 165, 173, 181, 189, 196, 203, 210, 216,
+        222, 227, 232, 237, 241, 244, 247, 250, 252, 254, 255, 256, 256
+    };
+    unsigned half = phase % (REEL_PHASES / 2);
+    int value = quarter[MIN(half, REEL_PHASES / 2 - half)];
+    return phase % REEL_PHASES < REEL_PHASES / 2 ? value : -value;
+}
+
+static void render_spoke(uint8_t image[HUB_SIZE][HUB_SIZE], unsigned phase)
+{
+    int ux = reel_sine(phase), uy = -reel_sine(phase + REEL_PHASES / 4);
+    int x1 = 8 * ux / 256, x2 = 22 * ux / 256;
+    int y1 = 8 * uy / 256, y2 = 22 * uy / 256;
+    for (int y = MIN(y1, y2) - 2; y <= MAX(y1, y2) + 2; y++) {
+        for (int x = MIN(x1, x2) - 2; x <= MAX(x1, x2) + 2; x++) {
+            /* Distances along and across the spoke keep its width constant as it turns. */
+            int along = x * ux + y * uy;
+            int edge = MIN(along - 8 * 256, 22 * 256 - along);
+            int coverage = MIN(edge, 2 * 256 - ABS(x * uy - y * ux));
+            if (coverage > 0) {
+                int shade = MIN(coverage, 256) * (COLOR_ALMOST_WHITE - COLOR_ALMOST_BLACK) / 256;
+                image[y + HUB_HALF][x + HUB_HALF] = COLOR_ALMOST_BLACK + shade;
+            }
+        }
+    }
+}
+
+static void draw_hubs(uint8_t *surface, unsigned phase, int full)
+{
+    static uint8_t images[2][HUB_SIZE][HUB_SIZE];
+    static unsigned front;
+    uint8_t (*next)[HUB_SIZE] = images[front ^ 1];
+    memset(next, 0, sizeof(images[0]));
+    for (unsigned i = 0; i < 3; i++) render_spoke(next, phase + i * (REEL_PHASES / 3));
+
+    /* Compose once in RAM. Both hubs receive the finished pixels, with no visible erase pass. */
+    for (int y = 0; y < HUB_SIZE; y++) {
+        uint8_t *row = surface + (REEL_Y - HUB_HALF + y) * BMPPITCH - HUB_HALF;
+        for (int x = 0; x < HUB_SIZE; x++) {
+            uint8_t ink = next[y][x];
+            if (ink == (full ? 0 : images[front][y][x])) continue;
+            row[reel_x[0] + x] = row[reel_x[1] + x] = ink ? ink : COLOR_BLACK;
+        }
+    }
+    front ^= 1;
+}
+
+static unsigned reel_phase(uint32_t now)
+{
+    static uint32_t last_tick, rotation_ms;
+    static int was_moving;
+    int moving = foreground_requested && audio_active && !paused;
+    if (moving && was_moving)
+        rotation_ms = (rotation_ms + (now - last_tick)) % (REEL_PHASES * REEL_FRAME_MS);
+    last_tick = now;
+    was_moving = moving;
+    return rotation_ms / REEL_FRAME_MS;
+}
+
+static void draw_dynamic(uint8_t *surface, int full)
+{
+    static const char *const modes[MODE_COUNT] = { "SEQUENCE", "REPEAT ALL", "REPEAT ONE", "SHUFFLE" };
+    static int last_winding;
+    unsigned tick = (unsigned)get_ms_clock() / UI_FRAME_MS;
     char text[96];
     int progress = total_bytes ? (int)(((uint64_t)played_bytes * 100) / total_bytes) : 0;
     if (progress > 100) progress = 100;
     int elapsed = sample_rate > 0 ? played_samples / sample_rate : 0;
     int duration = estimated_seconds;
-    if (audio_active && !paused) phase = (phase + 1) & 31;
+    int winding = progress * 14 / 100;
+    if (full || winding != last_winding) {
+        draw_winding(surface + REEL_Y * BMPPITCH + reel_x[0], 52 - winding);
+        draw_winding(surface + REEL_Y * BMPPITCH + reel_x[1], 38 + winding);
+        last_winding = winding;
+    }
 
     bmp_fill(COLOR_WHITE, 104, 64, 512, 34);
     marquee(title, tick, text, sizeof(text), FONT_LARGE);
@@ -267,8 +438,6 @@ static void draw_dynamic(void)
     marquee(artist, tick, text, sizeof(text), FONT_MED_LARGE);
     bmp_printf(FONT(FONT_MED_LARGE, COLOR_GRAY(30), COLOR_WHITE), 110, 104, "%s", text);
 
-    reel(235, 226, phase, 52 - progress * 14 / 100);
-    reel(485, 226, phase, 38 + progress * 14 / 100);
     bmp_fill(COLOR_BLACK, 72, 367, 576, 32);
     bmp_printf(FONT_MED, 72, 369, paused ? "II" : ">", 0);
     bmp_printf(FONT_MONO_20, 110, 373, "%02d:%02d", elapsed / 60, elapsed % 60);
@@ -277,8 +446,8 @@ static void draw_dynamic(void)
     if (duration > 0) bmp_printf(FONT_MONO_20, 515, 373, "~%02d:%02d", duration / 60, duration % 60);
     else bmp_printf(FONT_MONO_20, 515, 373, "--:--");
     bmp_fill(COLOR_BLACK, 72, 405, 576, 27);
-    bmp_printf(FONT_MED, 76, 407, "%s   VOL %d   DROPS %d",
-               paused ? "PAUSED" : (status[0] == 'C' || !track_count ? status : modes[play_mode]),
+    bmp_printf(FONT_MED, 76, 407, "%s%s   VOL %d   DROPS %d", paused ? "PAUSED  " : "",
+               notice ? notice : modes[mode_selection % MODE_COUNT],
                output_volume, (int)underruns);
 }
 
@@ -293,6 +462,11 @@ static void draw(void)
     bmp_fill(COLOR_BLACK, 92, 158, 536, 135);
     bmp_draw_rect(COLOR_ALMOST_WHITE, 92, 158, 535, 134);
     bmp_fill(COLOR_DARK_ORANGE_MOD, 235, 207, 250, 38);
+    for (int i = 0; i < COUNT(reel_x); i++) {
+        fill_circle(reel_x[i], REEL_Y, 31, COLOR_ALMOST_WHITE);
+        fill_circle(reel_x[i], REEL_Y, 25, COLOR_BLACK);
+        fill_circle(reel_x[i], REEL_Y, 5, COLOR_ALMOST_WHITE);
+    }
     draw_line(170, 350, 200, 306, COLOR_BLACK);
     draw_line(200, 306, 520, 306, COLOR_BLACK);
     draw_line(520, 306, 550, 350, COLOR_BLACK);
@@ -300,13 +474,154 @@ static void draw(void)
     draw_circle(632, 40, 5, COLOR_BLACK);
     draw_circle(88, 338, 5, COLOR_BLACK);
     draw_circle(632, 338, 5, COLOR_BLACK);
-    bmp_printf(FONT_SMALL, 60, 450, "SET PAUSE   Q MODE   MENU EXIT   LEFT/RIGHT TRACK   UP/DOWN VOL");
-    draw_dynamic();
+    bmp_printf(FONT_SMALL, 60, 450, "SET PAUSE   Q MODE   MENU %s   LEFT/RIGHT TRACK   UP/DOWN VOL",
+               allow_background ? "HIDE" : "EXIT");
+}
+
+static void draw_battery(int force)
+{
+    int level = GetBatteryLevel();
+    if (level < 0 || level > 100) level = -1;
+    if (!force && level == last_battery) return;
+    last_battery = level;
+    bmp_fill(COLOR_BLACK, 590, 0, 96, 24);
+    bmp_draw_rect(COLOR_WHITE, 592, 5, 29, 13);
+    bmp_fill(COLOR_WHITE, 622, 9, 3, 6);
+    if (level > 0)
+        bmp_fill(level <= 20 ? COLOR_ORANGE : COLOR_WHITE, 595, 8,
+                 (level * 24 + 99) / 100, 8);
+    if (level < 0) bmp_printf(FONT_MONO_20, 630, 1, "--%%");
+    else bmp_printf(FONT_MONO_20, 630, 1, "%d%%", level);
+}
+
+static void draw_clock(int force)
+{
+    static uint32_t last_read, interval;
+    uint32_t now = get_ms_clock();
+    if (!force && now - last_read < interval) return;
+    struct tm local = { .tm_hour = -1, .tm_min = -1, .tm_sec = -1 };
+    LoadCalendarFromRTC(&local);
+    last_read = now;
+    interval = 1000;
+    if ((unsigned)local.tm_hour >= 24 || (unsigned)local.tm_min >= 60) {
+        bmp_printf(FONT_MONO_20, 44, 1, "--:--");
+        return;
+    }
+    bmp_printf(FONT_MONO_20, 44, 1, "%02d:%02d", local.tm_hour, local.tm_min);
+    if ((unsigned)local.tm_sec < 60) interval = (60 - local.tm_sec) * 1000;
+}
+
+static void draw_level_meter(int full)
+{
+    /* Mean PCM magnitude, from -48 to -3 dB relative to full scale. */
+    static const uint16_t thresholds[] = {
+        130, 260, 519, 1036, 1642, 2603, 4125, 5827, 8231, 11627, 16423, 23198
+    };
+    static int previous;
+    unsigned level = audio_active && !paused ? playing_level : 0;
+    int lit = 0;
+    while (lit < COUNT(thresholds) && level >= thresholds[lit]) lit++;
+    if (!full && level && previous > lit + 2) lit = previous - 2;
+    if (full) {
+        bmp_printf(FONT_SMALL, 360 - bmp_string_width(FONT_SMALL, "LEVEL") / 2, 185, "LEVEL");
+        bmp_fill(COLOR_BLACK, 300, 213, 120, 26);
+        bmp_draw_rect(COLOR_GRAY(45), 300, 213, 119, 25);
+    }
+    for (int i = 0; i < COUNT(thresholds); i++) {
+        if (!full && (i < lit) == (i < previous)) continue;
+        int color = COLOR_GRAY(22);
+        if (i < lit) color = i < 8 ? COLOR_GREEN1 : i < 10 ? COLOR_YELLOW : COLOR_ORANGE;
+        bmp_fill(color, 307 + i * 9, 219, 7, 14);
+    }
+    previous = lit;
+}
+
+enum { FRAME_FULL, FRAME_PLAYBACK, FRAME_IDLE };
+
+static void release_page(void)
+{
+    if (!page_owned) return;
+    if (page_drawn && !ml_shutdown_requested) clrscr();
+    page_drawn = 0;
+    page_owned = 0;
+    menu_redraw_blocked = 0;
+    if (!ml_shutdown_requested) {
+        menu_set_dirty();
+        redraw();
+    }
+}
+
+static void refresh_player(int frame)
+{
+    static uint32_t last_ui, last_mini;
+    static unsigned drawn_phase;
+    static uint8_t *last_surface;
+    if (player_stopping()) return;
+    uint32_t now = get_ms_clock();
+    unsigned phase = reel_phase(now);
+    if (!foreground_requested) {
+        int leaving = page_owned;
+        release_page();
+        if (!notice && track_count && (leaving || frame == FRAME_FULL || now - last_mini >= 250)) {
+            last_mini = now;
+            now_playing_update(title, artist, sample_rate > 0 ? played_samples / sample_rate : 0, paused);
+        }
+        return;
+    }
+    uint32_t since_ui = now - last_ui;
+    int ui_due = frame == FRAME_PLAYBACK && since_ui >= UI_FRAME_MS;
+    if (page_drawn && frame == FRAME_PLAYBACK && !ui_due && phase == drawn_phase) return;
+    if ((!page_owned && menu_redraw_blocked) || !display_is_on() ||
+        !menu_active_and_not_hidden() || is_menu_help_active() ||
+        (launch_menu && !is_menu_entry_selected(launch_menu, "Music Player"))) {
+        leave_player();
+        release_page();
+        return;
+    }
+    if (!page_owned) {
+        now_playing_close();
+        if (!foreground_requested || player_stopping()) return;
+        page_owned = 1;
+        menu_redraw_blocked = 1;
+    }
+    uint8_t *surface = bmp_vram();
+    int full = !page_drawn || frame == FRAME_FULL || surface != last_surface;
+    last_surface = surface;
+    if (!surface) return;
+    if (full) {
+        draw();
+        page_drawn = 1;
+    }
+    if (full || (frame == FRAME_PLAYBACK && phase != drawn_phase)) {
+        draw_hubs(surface, phase, full);
+        drawn_phase = phase;
+    }
+    if (full || ui_due) {
+        draw_dynamic(surface, full);
+        draw_level_meter(full);
+        last_ui = full ? now : now - since_ui % UI_FRAME_MS;
+    }
+    if (full || ui_due || frame == FRAME_IDLE) {
+        draw_clock(full);
+        draw_battery(full);
+    }
+}
+
+static void wait_on_player(int at_end_of_sequence)
+{
+    refresh_player(FRAME_FULL);
+    while (!exit_requested && !command &&
+           (!at_end_of_sequence || mode_selection % MODE_COUNT == MODE_SEQUENCE)) {
+        if (!foreground_requested) { exit_requested = 1; break; }
+        msleep(100);
+        refresh_player(FRAME_IDLE);
+    }
 }
 
 static int play_track(void)
 {
     char path[160];
+    notice = NULL;
     snprintf(path, sizeof(path), MUSIC_DIR "%s", tracks[track_index]);
     snprintf(title, sizeof(title), "%s", tracks[track_index]);
     snprintf(artist, sizeof(artist), "Unknown");
@@ -319,18 +634,16 @@ static int play_track(void)
     if (!file || file == (FILE *)-1) return 0;
     int offset = read_metadata(file), buffered = 0, input_pos = 0, eof = 0, started = 0;
     int decoded_any = 0;
-    uint32_t last_draw = 0;
     played_bytes = offset;
     read_slot = write_slot = 0;
     memset((void *)slot_state, 0, sizeof(slot_state));
-    audio_stop = audio_active = 0;
+    dac_stop_sent = audio_stop = audio_active = 0;
     underruns = 0;
     music_decoder_init(&decoder);
-    snprintf(status, sizeof(status), "Decoding...");
-    draw();
-    while (!command) {
-        uint32_t now = get_ms_clock();
-        if ((uint32_t)(now - last_draw) >= 200) { draw_dynamic(); last_draw = now; }
+    refresh_player(FRAME_FULL);
+    while (!exit_requested && !command) {
+        refresh_player(FRAME_PLAYBACK);
+        if (exit_requested) break;
         if ((paused && started) || slot_state[write_slot]) { msleep(5); continue; }
         if (!eof && buffered < INPUT_SIZE - 4096) {
             if (input_pos) {
@@ -364,45 +677,39 @@ static int play_track(void)
         }
         if (info.hz != sample_rate || info.channels != channel_count) break;
         decoded_any = 1;
-        /* Hold the camera output at a known audible setting and adjust PCM gain. */
-        int gain = output_volume;
-        int16_t *output = pcm[write_slot];
-        if (info.channels == 2) {
-            for (int i = 0; i < samples; i++)
-                output[i] = (((int32_t)decoded_pcm[2 * i] + decoded_pcm[2 * i + 1]) * gain) / 256;
-        } else {
-            for (int i = 0; i < samples; i++) output[i] = ((int32_t)decoded_pcm[i] * gain) / 128;
-        }
-        slot_size[write_slot] = samples * sizeof(*output);
+        slot_level[write_slot] = mix_pcm(decoded_pcm, pcm[write_slot], samples, info.channels, output_volume);
+        slot_size[write_slot] = samples * sizeof(int16_t);
         slot_state[write_slot] = 1;
         write_slot = (write_slot + 1) % PCM_SLOTS;
         if (!started && slot_state[0] && slot_state[1] && (slot_state[11] || eof)) {
-            if (beep_playing) { snprintf(status, sizeof(status), "Audio is busy"); break; }
-            beep_playing = 1;
+            if (player_stopping()) break;
+            if (beep_playing) { notice = "Audio is busy"; break; }
+            output_owned = beep_playing = 1;
             SetSamplingRate(sample_rate, 1);
             MEM(0xC0920210) = 4; /* mono signed 16-bit PCM */
             PowerAudioOutput();
             audio_configure(1);
             SetAudioVolumeOut(3);
+            if (player_stopping()) break;
             slot_state[0] = slot_state[1] = 2;
             inflight[0] = 0; inflight[1] = 1; read_slot = 2;
+            playing_level = slot_level[0];
             audio_active = 1;
             StartASIFDMADAC(pcm[0], slot_size[0], pcm[1], slot_size[1], audio_callback, 0);
             started = 1;
-            snprintf(status, sizeof(status), "Playing %d Hz", sample_rate);
         }
     }
-    if (started && !command) {
+    if (started && !exit_requested && !command) {
         int pending;
         do {
-            uint32_t now = get_ms_clock();
-            if ((uint32_t)(now - last_draw) >= 200) { draw_dynamic(); last_draw = now; }
+            refresh_player(FRAME_PLAYBACK);
             pending = 0;
             for (int i = 0; i < PCM_SLOTS; i++) if (slot_state[i]) pending = 1;
             msleep(10);
-        } while (pending && !command && audio_active);
+        } while (pending && !exit_requested && !command && audio_active);
     }
     stop_audio();
+    if (exit_requested) release_page();
     FIO_CloseFile(file);
     music_decoder_finish(&decoder);
     return started;
@@ -411,79 +718,105 @@ static int play_track(void)
 static void player_task(void *unused)
 {
     (void)unused;
-    menu_redraw_blocked = 1;
     input = fio_malloc(INPUT_SIZE);
     silence = fio_malloc(PCM_BYTES);
     for (int i = 0; i < PCM_SLOTS; i++) pcm[i] = fio_malloc(PCM_BYTES);
     int allocated = input && silence;
     for (int i = 0; i < PCM_SLOTS; i++) if (!pcm[i]) allocated = 0;
-    if (!allocated) { snprintf(status, sizeof(status), "Memory allocation failed"); goto finish; }
+    if (!allocated) goto finish;
     memset(silence, 0, PCM_BYTES);
     scan_tracks();
+    shuffle_length = 0;
+    if (track_index >= track_count) track_index = 0;
     if (!track_count) {
         snprintf(title, sizeof(title), "No MP3 files");
         snprintf(artist, sizeof(artist), "Copy files to ML/MUSIC/");
-        snprintf(status, sizeof(status), "MENU: exit");
-        draw();
-        while (!command) msleep(100);
+        notice = "MENU: exit";
+        paused = 0;
+        played_bytes = total_bytes = estimated_seconds = 0;
+        played_samples = underruns = 0;
+        wait_on_player(0);
         goto finish;
     }
-    while (command != CMD_EXIT) {
+    if (mode_selection % MODE_COUNT == MODE_SHUFFLE) track_index = rand() % track_count;
+    while (!exit_requested) {
         command = CMD_NONE;
         paused = 0;
         int ok = play_track();
-        if (command == CMD_EXIT) break;
-        if (command == CMD_PREV) track_index = (track_index + track_count - 1) % track_count;
-        else if (command == CMD_NEXT) track_index = (track_index + 1) % track_count;
-        else if (command == CMD_RESTART) { }
-        else if (!ok) {
-            snprintf(status, sizeof(status), "Cannot play this MP3");
-            draw();
-            while (!command) msleep(100);
-            if (command == CMD_EXIT) break;
-            if (command == CMD_NEXT) track_index = (track_index + 1) % track_count;
-            if (command == CMD_PREV) track_index = (track_index + track_count - 1) % track_count;
-        } else if (play_mode == MODE_ONE_LOOP) { }
-        else if (++track_index >= track_count) {
-            track_index = 0;
-            if (play_mode == MODE_SEQUENCE) {
-                snprintf(status, sizeof(status), "End of playlist");
-                draw();
-                while (!command) msleep(100);
-                if (command == CMD_EXIT) break;
-                if (command == CMD_PREV) track_index = track_count - 1;
-                else if (command == CMD_NEXT && track_count > 1) track_index = 1;
-            }
+        if (exit_requested) break;
+        if (!command && !ok) {
+            if (!notice) notice = "Cannot play this MP3";
+            wait_on_player(0);
+        } else if (!command && mode_selection % MODE_COUNT == MODE_SEQUENCE && track_index == track_count - 1) {
+            notice = "End of playlist";
+            wait_on_player(1);
         }
+        if (exit_requested) break;
+        unsigned selection = mode_selection;
+        int action = command;
+        if (action || selection % MODE_COUNT != MODE_ONE_LOOP)
+            move_track(action == CMD_PREV ? -1 : 1, selection);
     }
 finish:
     stop_audio();
+    release_page();
+    now_playing_close();
     if (input) fio_free(input);
     if (silence) fio_free(silence);
     for (int i = 0; i < PCM_SLOTS; i++) if (pcm[i]) { fio_free(pcm[i]); pcm[i] = 0; }
     input = NULL; silence = NULL;
-    clrscr();
-    menu_redraw_blocked = 0;
+    foreground_requested = 0;
     running = 0;
 }
 
 static MENU_SELECT_FUNC(start_player)
 {
-    if (running) return;
-    running = 1;
+    if (RECORDING || ml_shutdown_requested || (menu_redraw_blocked && !page_owned) ||
+        (running && (foreground_requested || exit_requested))) return;
+    launch_menu = is_menu_entry_selected("Games", "Music Player") ? "Games" :
+                  is_menu_entry_selected("MyMenu", "Music Player") ? "MyMenu" : NULL;
+    foreground_requested = 1;
+    if (running) return; /* Reopen the existing session without touching its audio buffers. */
     command = CMD_NONE;
-    if (IS_ERROR(task_create("music7d", 0x1c, 0x10000, player_task, 0))) running = 0;
+    exit_requested = 0;
+    running = 1;
+    page_owned = 1;
+    menu_redraw_blocked = 1;
+    if (IS_ERROR(task_create("music7d", 0x1c, 0x10000, player_task, 0))) {
+        release_page();
+        foreground_requested = 0;
+        running = 0;
+    }
+}
+
+static MENU_SELECT_FUNC(stop_player)
+{
+    if (running) exit_requested = 1;
 }
 
 static unsigned int keys(unsigned int key)
 {
-    if (!running) return 1;
+    if (!running || exit_requested) return 1;
+    /* On the 7D START/STOP is also the photo Live View button. */
+    if (key == MODULE_KEY_REC || (key == MODULE_KEY_LV && is_movie_mode()) || RECORDING) {
+        exit_requested = 1;
+        return 1;
+    }
+    if (!foreground_requested) return 1;
     switch (key) {
-        case MODULE_KEY_MENU: command = CMD_EXIT; break;
+        case MODULE_KEY_MENU: leave_player(); break;
+        case MODULE_KEY_PLAY: case MODULE_KEY_TRASH: case MODULE_KEY_INFO:
+        case MODULE_KEY_LV: case MODULE_KEY_PICSTYLE:
+        case MODULE_KEY_PRESS_HALFSHUTTER: case MODULE_KEY_PRESS_FULLSHUTTER:
+        case MODULE_KEY_WHEEL_UP: case MODULE_KEY_WHEEL_DOWN:
+        case MODULE_KEY_WHEEL_LEFT: case MODULE_KEY_WHEEL_RIGHT:
+        case MODULE_KEY_JOY_CENTER: case MODULE_KEY_PRESS_ZOOMIN:
+            leave_player();
+            return 1; /* Forward the navigation key to its normal handler. */
         case MODULE_KEY_PRESS_LEFT: command = CMD_PREV; break;
         case MODULE_KEY_PRESS_RIGHT: command = CMD_NEXT; break;
         case MODULE_KEY_PRESS_SET: paused = !paused; break;
-        case MODULE_KEY_Q: play_mode = (play_mode + 1) % 3; break;
+        case MODULE_KEY_Q: mode_selection++; break;
         case MODULE_KEY_PRESS_UP:
             if (output_volume < 8) output_volume++;
             break;
@@ -497,7 +830,16 @@ static unsigned int keys(unsigned int key)
 }
 
 static struct menu_entry player_menu[] = {
-    { .name = "Music Player", .select = start_player, .help = "Play MP3 files from ML/MUSIC" }
+    {
+        .name = "Music Player", .select = start_player,
+        .help = "SET: open player. Q: background playback and stop.",
+        .children = (struct menu_entry[]) {
+            { .name = "Background play", .priv = (void *)&allow_background, .max = 1,
+              .choices = CHOICES("OFF", "ON"), .help = "Keep playing while taking photos. Movies stop the music." },
+            { .name = "Stop playback", .select = stop_player, .help = "End the current music session." },
+            MENU_EOL
+        }
+    }
 };
 
 static unsigned int init(void)
@@ -509,7 +851,7 @@ static unsigned int init(void)
 
 static unsigned int deinit(void)
 {
-    if (running) { command = CMD_EXIT; while (running) msleep(20); }
+    if (running) { exit_requested = 1; while (running) msleep(20); }
     menu_remove("Games", player_menu, COUNT(player_menu));
     return 0;
 }
@@ -521,3 +863,9 @@ MODULE_INFO_END()
 MODULE_CBRS_START()
     MODULE_CBR(CBR_KEYPRESS, keys, 0)
 MODULE_CBRS_END()
+MODULE_PROPHANDLERS_START()
+    MODULE_PROPHANDLER(PROP_MVR_REC_START)
+MODULE_PROPHANDLERS_END()
+MODULE_CONFIGS_START()
+    MODULE_CONFIG(allow_background)
+MODULE_CONFIGS_END()
